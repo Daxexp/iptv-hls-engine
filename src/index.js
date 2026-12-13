@@ -1,20 +1,39 @@
+const CONFIG = {
+  CHANNEL_PREFIX: "ch293/",
+  TARGET_SEGMENT_SECONDS: 4,
+  IDLE_TIMEOUT_MS: 12000,
+  CONNECT_TIMEOUT_MS: 15000,
+  ALARM_RUN_MS: 13 * 60 * 1000,
+  NEXT_ALARM_MS: 13 * 60 * 1000 + 20000,
+  RETRY_MIN_MS: 1000,
+  RETRY_MAX_MS: 8000,
+  PLAYLIST_WINDOW: 10
+};
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
-      return new Response("IPTV HLS Engine Ready");
+      return new Response("IPTV HLS Engine Ready", {
+        headers: { "Cache-Control": "no-store" }
+      });
     }
 
-    if (url.pathname === "/live.m3u8") {
-      const id = env.HLS_PACKAGER.idFromName("channel-293");
-      const stub = env.HLS_PACKAGER.get(id);
-
-      return stub.fetch(request);
+    if (
+      url.pathname !== "/live.m3u8" &&
+      !/^\/seg_[0-9]{8}\.ts$/.test(url.pathname) &&
+      url.pathname !== "/status"
+    ) {
+      return new Response("Not Found", { status: 404 });
     }
 
-    return new Response("Not Found", { status: 404 });
+    if (!env.HLS_PACKAGER || !env.HLS_BUCKET) {
+      return new Response("HLS bindings are missing", { status: 500 });
+    }
+
+    const id = env.HLS_PACKAGER.idFromName("channel-293");
+    return env.HLS_PACKAGER.get(id).fetch(request);
   }
 };
 
@@ -25,9 +44,504 @@ export class HlsPackager {
   }
 
   async fetch(request) {
-    return new Response(
-      "HLS Packager namespace created. Waiting for packager implementation.",
-      { status: 503 }
-    );
+    const url = new URL(request.url);
+    const cors = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "Range",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range",
+      "Cache-Control": "no-store"
+    };
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: cors });
+    }
+    if (!["GET", "HEAD"].includes(request.method)) {
+      return new Response("Method Not Allowed", { status: 405, headers: cors });
+    }
+
+    if (url.pathname === "/status") {
+      const [status, segments, lastError] = await Promise.all([
+        this.ctx.storage.get("status"),
+        this.ctx.storage.get("segments"),
+        this.ctx.storage.get("lastError")
+      ]);
+      return Response.json({
+        status: status || "not-started",
+        publishedSegments: (segments || []).length,
+        lastError: lastError || null
+      }, { headers: cors });
+    }
+
+    if (url.pathname === "/live.m3u8") {
+      if (!this.env.SOURCE_URL) {
+        return new Response("SOURCE_URL secret is missing", { status: 500, headers: cors });
+      }
+
+      const alarm = await this.ctx.storage.getAlarm();
+      if (alarm === null) {
+        await this.ctx.storage.put("status", "starting");
+        await this.ctx.storage.setAlarm(Date.now() + 250);
+      }
+
+      const segments = (await this.ctx.storage.get("segments")) || [];
+      if (segments.length === 0) {
+        return new Response("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n", {
+          status: 503,
+          headers: {
+            ...cors,
+            "Content-Type": "application/vnd.apple.mpegurl",
+            "Retry-After": "2"
+          }
+        });
+      }
+
+      const maxDuration = Math.max(...segments.map(s => s.duration));
+      const targetDuration = Math.max(6, Math.ceil(maxDuration));
+      const lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        `#EXT-X-TARGETDURATION:${targetDuration}`,
+        `#EXT-X-MEDIA-SEQUENCE:${segments[0].sequence}`,
+        "#EXT-X-INDEPENDENT-SEGMENTS"
+      ];
+
+      for (const segment of segments) {
+        if (segment.discontinuity) lines.push("#EXT-X-DISCONTINUITY");
+        lines.push(`#EXTINF:${segment.duration.toFixed(3)},`);
+        lines.push(segment.filename);
+      }
+
+      return new Response(lines.join("\n") + "\n", {
+        headers: {
+          ...cors,
+          "Content-Type": "application/vnd.apple.mpegurl",
+          "Cache-Control": "no-store, no-cache, must-revalidate"
+        }
+      });
+    }
+
+    const match = url.pathname.match(/^\/seg_([0-9]{8})\.ts$/);
+    if (match) {
+      const key = `${CONFIG.CHANNEL_PREFIX}seg_${match[1]}.ts`;
+      const object = await this.env.HLS_BUCKET.get(key);
+      if (!object) return new Response("Segment not found", { status: 404, headers: cors });
+      return new Response(request.method === "HEAD" ? null : object.body, {
+        headers: {
+          ...cors,
+          "Content-Type": "video/mp2t",
+          "Content-Length": String(object.size),
+          "Cache-Control": "public, max-age=30"
+        }
+      });
+    }
+
+    return new Response("Not Found", { status: 404, headers: cors });
   }
+
+  async alarm() {
+    // Schedule the next ingestion window before starting this one.
+    await this.ctx.storage.setAlarm(Date.now() + CONFIG.NEXT_ALARM_MS);
+    await this.ctx.storage.put("status", "connecting");
+    await this.ctx.storage.delete("lastError");
+
+    const segmenter = new TsHlsSegmenter(this.env, this.ctx);
+    await segmenter.initialize();
+
+    const startedAt = Date.now();
+    let retryDelay = CONFIG.RETRY_MIN_MS;
+    let fatalStatus = false;
+
+    while (Date.now() - startedAt < CONFIG.ALARM_RUN_MS) {
+      let controller;
+      let response;
+      let reader;
+
+      try {
+        controller = new AbortController();
+        const connectTimer = setTimeout(() => controller.abort(), CONFIG.CONNECT_TIMEOUT_MS);
+        try {
+          response = await fetch(this.env.SOURCE_URL, {
+            method: "GET",
+            redirect: "follow",
+            headers: { "Accept": "*/*" },
+            signal: controller.signal
+          });
+        } finally {
+          clearTimeout(connectTimer);
+        }
+
+        if (!response.ok || !response.body) {
+          const status = response.status;
+          try { await response.body?.cancel(); } catch {}
+          controller.abort();
+          await this.ctx.storage.put("lastError", `Source returned HTTP ${status}`);
+          if ([401, 403, 404, 410].includes(status)) {
+            fatalStatus = true;
+            break;
+          }
+          await sleep(retryDelay);
+          retryDelay = Math.min(retryDelay * 2, CONFIG.RETRY_MAX_MS);
+          continue;
+        }
+
+        await this.ctx.storage.put("status", "running");
+        reader = response.body.getReader();
+        let received = false;
+        let connectionEnded = false;
+
+        while (!connectionEnded && Date.now() - startedAt < CONFIG.ALARM_RUN_MS) {
+          const result = await readWithTimeout(reader, CONFIG.IDLE_TIMEOUT_MS);
+          if (result.timeout) {
+            await this.ctx.storage.put("lastError", "Source idle timeout; reconnecting");
+            break;
+          }
+          if (result.value.done) {
+            await this.ctx.storage.put("lastError", "Source connection ended; reconnecting");
+            break;
+          }
+          if (result.value.value && result.value.value.byteLength) {
+            received = true;
+            await segmenter.push(result.value.value);
+          }
+        }
+
+        try { await reader.cancel(); } catch {}
+        try { reader.releaseLock(); } catch {}
+        reader = null;
+        controller.abort();
+        controller = null;
+
+        await segmenter.endConnection();
+        retryDelay = received ? CONFIG.RETRY_MIN_MS : Math.min(retryDelay * 2, CONFIG.RETRY_MAX_MS);
+        if (Date.now() - startedAt < CONFIG.ALARM_RUN_MS) await sleep(retryDelay);
+      } catch (error) {
+        try { await reader?.cancel(); } catch {}
+        try { controller?.abort(); } catch {}
+        await segmenter.endConnection();
+        await this.ctx.storage.put("lastError", String(error?.message || error).slice(0, 300));
+        if (Date.now() - startedAt < CONFIG.ALARM_RUN_MS) {
+          await sleep(retryDelay);
+          retryDelay = Math.min(retryDelay * 2, CONFIG.RETRY_MAX_MS);
+        }
+      }
+
+      if (fatalStatus) break;
+    }
+
+    await segmenter.endConnection();
+    await this.ctx.storage.put("status", fatalStatus ? "source-auth-or-not-found-error" : "waiting-for-next-ingestion-window");
+  }
+}
+
+class TsHlsSegmenter {
+  constructor(env, ctx) {
+    this.env = env;
+    this.ctx = ctx;
+    this.sequence = 1;
+    this.segments = [];
+    this.carry = new Uint8Array(0);
+    this.synced = false;
+    this.pmtPid = null;
+    this.videoPid = null;
+    this.videoCodec = "h264";
+    this.patPackets = [];
+    this.pmtPackets = [];
+    this.group = null;
+    this.segmentPackets = [];
+    this.segmentStart = 0;
+    this.segmentDiscontinuity = false;
+    this.nextDiscontinuity = false;
+  }
+
+  async initialize() {
+    this.sequence = (await this.ctx.storage.get("nextSequence")) || 1;
+    this.segments = (await this.ctx.storage.get("segments")) || [];
+    this.nextDiscontinuity = this.segments.length > 0;
+  }
+
+  async push(chunk) {
+    if (!chunk || !chunk.byteLength) return;
+    const data = joinBytes(this.carry, chunk);
+    let offset = 0;
+
+    if (!this.synced) {
+      let found = -1;
+      for (let i = 0; i + 188 < data.length; i++) {
+        if (data[i] === 0x47 && data[i + 188] === 0x47) {
+          found = i;
+          break;
+        }
+      }
+      if (found < 0) {
+        this.carry = data.length > 376 ? data.slice(data.length - 376) : data;
+        return;
+      }
+      offset = found;
+      this.synced = true;
+    }
+
+    while (offset + 188 <= data.length) {
+      if (data[offset] !== 0x47) {
+        this.synced = false;
+        this.carry = data.slice(offset);
+        return;
+      }
+      await this.processPacket(data.subarray(offset, offset + 188));
+      offset += 188;
+    }
+    this.carry = data.slice(offset);
+  }
+
+  async processPacket(packet) {
+    const pid = ((packet[1] & 0x1f) << 8) | packet[2];
+    const payloadStart = (packet[1] & 0x40) !== 0;
+    const adaptationControl = (packet[3] >> 4) & 0x03;
+    if (adaptationControl === 0) return;
+
+    let payloadOffset = 4;
+    let randomAccess = false;
+    if (adaptationControl & 0x02) {
+      const adaptationLength = packet[4];
+      if (adaptationLength > 0) randomAccess = (packet[5] & 0x40) !== 0;
+      payloadOffset = 5 + adaptationLength;
+    }
+    const hasPayload = (adaptationControl & 0x01) !== 0 && payloadOffset < 188;
+    const payload = hasPayload ? packet.subarray(payloadOffset) : null;
+
+    if (pid === 0 && payloadStart && payload) {
+      this.patPackets = [packet.slice()];
+      const parsedPmtPid = parsePat(payload);
+      if (parsedPmtPid !== null) this.pmtPid = parsedPmtPid;
+    } else if (this.pmtPid !== null && pid === this.pmtPid && payloadStart && payload) {
+      this.pmtPackets = [packet.slice()];
+      const info = parsePmt(payload);
+      if (info) {
+        this.videoPid = info.pid;
+        this.videoCodec = info.codec;
+      }
+    }
+
+    const isVideoPesStart = this.videoPid !== null && pid === this.videoPid && payloadStart && payload &&
+      payload.length >= 6 && payload[0] === 0 && payload[1] === 0 && payload[2] === 1;
+
+    if (isVideoPesStart) {
+      await this.finishGroup();
+      this.group = {
+        packets: [],
+        startedAt: Date.now(),
+        keyframe: randomAccess,
+        scanTail: new Uint8Array(0)
+      };
+      this.group.packets.push(packet.slice());
+      const esOffset = getPesPayloadOffset(payload);
+      if (esOffset < payload.length) this.scanForKeyframe(this.group, payload.subarray(esOffset));
+      return;
+    }
+
+    if (this.group) {
+      this.group.packets.push(packet.slice());
+      if (randomAccess) this.group.keyframe = true;
+      if (pid === this.videoPid && payload && !payloadStart) {
+        this.scanForKeyframe(this.group, payload);
+      }
+    }
+  }
+
+  scanForKeyframe(group, bytes) {
+    if (group.keyframe || !bytes || !bytes.length) return;
+    const data = joinBytes(group.scanTail, bytes);
+
+    for (let i = 0; i + 4 < data.length; i++) {
+      let header = -1;
+      if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+        header = i + 3;
+      } else if (i + 4 < data.length && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) {
+        header = i + 4;
+      }
+      if (header < 0 || header >= data.length) continue;
+
+      if (this.videoCodec === "h264") {
+        if ((data[header] & 0x1f) === 5) {
+          group.keyframe = true;
+          break;
+        }
+      } else if (this.videoCodec === "hevc") {
+        const nalType = (data[header] >> 1) & 0x3f;
+        if (nalType >= 16 && nalType <= 21) {
+          group.keyframe = true;
+          break;
+        }
+      } else if (this.videoCodec === "mpeg2") {
+        if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && data[i + 3] === 0 && i + 5 < data.length) {
+          if (((data[i + 5] >> 3) & 0x07) === 1) {
+            group.keyframe = true;
+            break;
+          }
+        }
+      }
+    }
+
+    group.scanTail = data.slice(Math.max(0, data.length - 4));
+  }
+
+  async finishGroup() {
+    const group = this.group;
+    if (!group) return;
+    this.group = null;
+
+    if (this.segmentPackets.length === 0) {
+      if (!group.keyframe) return;
+      this.segmentDiscontinuity = this.nextDiscontinuity;
+      this.nextDiscontinuity = false;
+      this.segmentPackets = [
+        ...this.patPackets.map(p => p.slice()),
+        ...this.pmtPackets.map(p => p.slice()),
+        ...group.packets
+      ];
+      this.segmentStart = group.startedAt;
+      return;
+    }
+
+    const elapsed = (group.startedAt - this.segmentStart) / 1000;
+    if (group.keyframe && elapsed >= CONFIG.TARGET_SEGMENT_SECONDS) {
+      await this.writeSegment(Math.max(0.5, elapsed));
+      this.segmentDiscontinuity = this.nextDiscontinuity;
+      this.nextDiscontinuity = false;
+      this.segmentPackets = [
+        ...this.patPackets.map(p => p.slice()),
+        ...this.pmtPackets.map(p => p.slice()),
+        ...group.packets
+      ];
+      this.segmentStart = group.startedAt;
+    } else {
+      this.segmentPackets.push(...group.packets);
+    }
+  }
+
+  async endConnection() {
+    await this.finishGroup();
+    if (this.segmentPackets.length) {
+      const duration = Math.max(0.5, (Date.now() - this.segmentStart) / 1000);
+      await this.writeSegment(duration);
+      this.segmentPackets = [];
+    }
+    this.nextDiscontinuity = true;
+  }
+
+  async writeSegment(duration) {
+    if (!this.segmentPackets.length) return;
+    const body = concatPackets(this.segmentPackets);
+    const filename = `seg_${String(this.sequence).padStart(8, "0")}.ts`;
+    const key = `${CONFIG.CHANNEL_PREFIX}${filename}`;
+
+    await this.env.HLS_BUCKET.put(key, body, {
+      httpMetadata: {
+        contentType: "video/mp2t",
+        cacheControl: "public, max-age=30"
+      }
+    });
+
+    this.segments.push({
+      sequence: this.sequence,
+      filename,
+      duration: Number(duration.toFixed(3)),
+      discontinuity: this.segmentDiscontinuity
+    });
+    this.sequence += 1;
+
+    const removed = this.segments.length > CONFIG.PLAYLIST_WINDOW
+      ? this.segments.splice(0, this.segments.length - CONFIG.PLAYLIST_WINDOW)
+      : [];
+
+    await Promise.all(removed.map(item =>
+      this.env.HLS_BUCKET.delete(`${CONFIG.CHANNEL_PREFIX}${item.filename}`)
+    ));
+
+    await this.ctx.storage.put("nextSequence", this.sequence);
+    await this.ctx.storage.put("segments", this.segments);
+    await this.ctx.storage.put("lastSegmentAt", Date.now());
+    this.segmentPackets = [];
+  }
+}
+
+function parsePat(payload) {
+  if (!payload || payload.length < 8) return null;
+  const pointer = payload[0];
+  const start = 1 + pointer;
+  if (start + 12 > payload.length || payload[start] !== 0x00) return null;
+  const sectionLength = ((payload[start + 1] & 0x0f) << 8) | payload[start + 2];
+  const end = Math.min(start + 3 + sectionLength - 4, payload.length);
+  for (let i = start + 8; i + 4 <= end; i += 4) {
+    const program = (payload[i] << 8) | payload[i + 1];
+    const pid = ((payload[i + 2] & 0x1f) << 8) | payload[i + 3];
+    if (program !== 0) return pid;
+  }
+  return null;
+}
+
+function parsePmt(payload) {
+  if (!payload || payload.length < 16) return null;
+  const pointer = payload[0];
+  const start = 1 + pointer;
+  if (start + 16 > payload.length || payload[start] !== 0x02) return null;
+  const sectionLength = ((payload[start + 1] & 0x0f) << 8) | payload[start + 2];
+  const end = Math.min(start + 3 + sectionLength - 4, payload.length);
+  const programInfoLength = ((payload[start + 10] & 0x0f) << 8) | payload[start + 11];
+  let offset = start + 12 + programInfoLength;
+  while (offset + 5 <= end) {
+    const streamType = payload[offset];
+    const pid = ((payload[offset + 1] & 0x1f) << 8) | payload[offset + 2];
+    const infoLength = ((payload[offset + 3] & 0x0f) << 8) | payload[offset + 4];
+    if (streamType === 0x1b) return { pid, codec: "h264" };
+    if (streamType === 0x24) return { pid, codec: "hevc" };
+    if (streamType === 0x02) return { pid, codec: "mpeg2" };
+    offset += 5 + infoLength;
+  }
+  return null;
+}
+
+function getPesPayloadOffset(payload) {
+  if (payload.length >= 9 && (payload[6] & 0xc0) === 0x80) {
+    return Math.min(payload.length, 9 + payload[8]);
+  }
+  return Math.min(payload.length, 6);
+}
+
+function joinBytes(a, b) {
+  if (!a || a.length === 0) return b.slice();
+  if (!b || b.length === 0) return a.slice();
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function concatPackets(packets) {
+  let total = 0;
+  for (const packet of packets) total += packet.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const packet of packets) {
+    out.set(packet, offset);
+    offset += packet.length;
+  }
+  return out;
+}
+
+async function readWithTimeout(reader, timeoutMs) {
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => resolve({ timeout: true }), timeoutMs);
+  });
+  const read = reader.read().then(value => ({ timeout: false, value }));
+  try {
+    return await Promise.race([read, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
