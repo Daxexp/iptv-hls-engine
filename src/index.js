@@ -1,9 +1,10 @@
 const CONFIG = {
-  CHANNEL_PREFIX: "ch293/",
-  TARGET_SEGMENT_SECONDS: 4,
-  // The existing live playlist already advertised a 6-second HLS target duration.
-  // Keep that value stable for connected players; do not lower it mid-playlist.
-  MIN_TARGET_DURATION_SECONDS: 6,
+  CHANNEL_PREFIX: "ch293-live-edge-v3/",
+  TARGET_SEGMENT_SECONDS: 2,
+  // Fresh DO identity and R2 prefix reset the stored target duration.
+  // Segment on keyframes from 2 seconds onward; target duration starts at 4 seconds.
+  MIN_TARGET_DURATION_SECONDS: 4,
+  GENERATION: "live-edge-v3",
   PLAYLIST_WINDOW_SECONDS: 13,
   MIN_PLAYLIST_SEGMENTS: 3,
   IDLE_TIMEOUT_MS: 12000,
@@ -36,7 +37,7 @@ export default {
       return new Response("HLS bindings are missing", { status: 500 });
     }
 
-    const id = env.HLS_PACKAGER.idFromName("channel-293");
+    const id = env.HLS_PACKAGER.idFromName("channel-293-live-edge-v3");
     return env.HLS_PACKAGER.get(id).fetch(request);
   }
 };
@@ -78,6 +79,7 @@ export class HlsPackager {
       const active = segments || [];
       return Response.json({
         status: status || "not-started",
+        generation: CONFIG.GENERATION,
         publishedSegments: active.length,
         playlistDurationSeconds: Number(active.reduce((sum, item) => sum + (item.duration || 0), 0).toFixed(2)),
         segmentDurationsSeconds: active.map(item => item.duration),
@@ -96,6 +98,8 @@ export class HlsPackager {
         return new Response("SOURCE_URL secret is missing", { status: 500, headers: cors });
       }
 
+      // Mark this new, isolated playlist generation before starting ingestion.
+      await this.ctx.storage.put("generation", CONFIG.GENERATION);
       const alarm = await this.ctx.storage.getAlarm();
       if (alarm === null) {
         await this.ctx.storage.put("status", "starting");
@@ -103,8 +107,19 @@ export class HlsPackager {
       }
 
       const segments = (await this.ctx.storage.get("segments")) || [];
-      if (segments.length === 0) {
-        return new Response("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n", {
+      const storedTargetDuration = (await this.ctx.storage.get("targetDuration")) || CONFIG.MIN_TARGET_DURATION_SECONDS;
+      const maxDuration = segments.length ? Math.max(...segments.map(s => s.duration)) : 0;
+      const targetDuration = Math.max(CONFIG.MIN_TARGET_DURATION_SECONDS, storedTargetDuration, Math.ceil(maxDuration));
+      const availableDuration = segments.reduce((sum, item) => sum + (item.duration || 0), 0);
+      const requiredStartupDuration = Math.max(
+        CONFIG.PLAYLIST_WINDOW_SECONDS,
+        3 * targetDuration
+      );
+
+      // Do not expose an undersized live playlist during startup. Wait until
+      // the rolling window has enough media for stable HLS playback.
+      if (segments.length < CONFIG.MIN_PLAYLIST_SEGMENTS || availableDuration < requiredStartupDuration) {
+        return new Response(`#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${targetDuration}\n`, {
           status: 503,
           headers: {
             ...cors,
@@ -113,10 +128,6 @@ export class HlsPackager {
           }
         });
       }
-
-      const maxDuration = Math.max(...segments.map(s => s.duration));
-      const storedTargetDuration = (await this.ctx.storage.get("targetDuration")) || CONFIG.MIN_TARGET_DURATION_SECONDS;
-      const targetDuration = Math.max(CONFIG.MIN_TARGET_DURATION_SECONDS, storedTargetDuration, Math.ceil(maxDuration));
       const discontinuitySequence = (await this.ctx.storage.get("discontinuitySequence")) || 0;
       const lines = [
         "#EXTM3U",
@@ -160,6 +171,13 @@ export class HlsPackager {
   }
 
   async alarm() {
+    // Retire the previous Durable Object instance. Its old persisted alarm must not
+    // compete with the new live13-v2 instance after this deployment.
+    if ((await this.ctx.storage.get("generation")) !== CONFIG.GENERATION) {
+      await this.ctx.storage.put("status", "retired");
+      return;
+    }
+
     // Schedule the next ingestion window before starting this one.
     await this.ctx.storage.setAlarm(Date.now() + CONFIG.NEXT_ALARM_MS);
     await this.ctx.storage.put("status", "connecting");
@@ -474,22 +492,10 @@ class TsHlsSegmenter {
   }
 
   async endConnection() {
-    // The current PES may be truncated because the upstream socket ended.
-    // Keep only complete PES groups already accumulated in segmentPackets.
+    // Do not publish a segment cut off by an upstream disconnect.
+    // The next connection must resynchronize TS packets, reacquire PAT/PMT,
+    // and begin a fresh segment at a detected video keyframe.
     this.group = null;
-
-    if (this.segmentPackets.length) {
-      const duration = (Date.now() - this.segmentStart) / 1000;
-      if (duration >= 1.0) {
-        await this.writeSegment(duration);
-      } else {
-        // Avoid publishing extremely short tail fragments that can destabilize players.
-        this.segmentPackets = [];
-      }
-    }
-
-    // A new HTTP response may begin at a different byte offset or with new PSI tables.
-    // Reset packet synchronization and program discovery before reading it.
     this.carry = new Uint8Array(0);
     this.synced = false;
     this.pmtPid = null;
