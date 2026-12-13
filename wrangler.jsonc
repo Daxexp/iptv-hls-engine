@@ -1,0 +1,26 @@
+
+{
+  "name": "iptv-hls-engine",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-14",
+  "r2_buckets": [
+    {
+      "binding": "HLS_BUCKET",
+      "bucket_name": "iptv-hls"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HLS_PACKAGER",
+        "class_name": "HlsPackager"
+      }
+    ]
+  },
+  "exports": {
+    "HlsPackager": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}
