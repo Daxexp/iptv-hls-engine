@@ -1,13 +1,17 @@
 const CONFIG = {
   CHANNEL_PREFIX: "ch293/",
-  TARGET_SEGMENT_SECONDS: 6,
+  TARGET_SEGMENT_SECONDS: 4,
+  // The existing live playlist already advertised a 6-second HLS target duration.
+  // Keep that value stable for connected players; do not lower it mid-playlist.
+  MIN_TARGET_DURATION_SECONDS: 6,
+  PLAYLIST_WINDOW_SECONDS: 13,
+  MIN_PLAYLIST_SEGMENTS: 3,
   IDLE_TIMEOUT_MS: 12000,
   CONNECT_TIMEOUT_MS: 15000,
   ALARM_RUN_MS: 13 * 60 * 1000,
   NEXT_ALARM_MS: 13 * 60 * 1000 + 2000,
   RETRY_MIN_MS: 1000,
   RETRY_MAX_MS: 8000,
-  PLAYLIST_WINDOW: 15
 };
 
 export default {
@@ -61,17 +65,24 @@ export class HlsPackager {
     }
 
     if (url.pathname === "/status") {
-      const [status, segments, lastError, lastSegmentAt, reconnects, nextSequence] = await Promise.all([
+      const [status, segments, lastError, lastSegmentAt, reconnects, nextSequence, targetDuration, retiredSegments] = await Promise.all([
         this.ctx.storage.get("status"),
         this.ctx.storage.get("segments"),
         this.ctx.storage.get("lastError"),
         this.ctx.storage.get("lastSegmentAt"),
         this.ctx.storage.get("reconnects"),
-        this.ctx.storage.get("nextSequence")
+        this.ctx.storage.get("nextSequence"),
+        this.ctx.storage.get("targetDuration"),
+        this.ctx.storage.get("retiredSegments")
       ]);
+      const active = segments || [];
       return Response.json({
         status: status || "not-started",
-        publishedSegments: (segments || []).length,
+        publishedSegments: active.length,
+        playlistDurationSeconds: Number(active.reduce((sum, item) => sum + (item.duration || 0), 0).toFixed(2)),
+        segmentDurationsSeconds: active.map(item => item.duration),
+        targetDurationSeconds: targetDuration || CONFIG.MIN_TARGET_DURATION_SECONDS,
+        retiredSegmentsAwaitingSafeDelete: (retiredSegments || []).length,
         nextSequence: nextSequence || 1,
         lastSegmentAt: lastSegmentAt || null,
         secondsSinceLastSegment: lastSegmentAt ? Math.round((Date.now() - lastSegmentAt) / 1000) : null,
@@ -104,15 +115,15 @@ export class HlsPackager {
       }
 
       const maxDuration = Math.max(...segments.map(s => s.duration));
-      const targetDuration = Math.max(6, Math.ceil(maxDuration));
+      const storedTargetDuration = (await this.ctx.storage.get("targetDuration")) || CONFIG.MIN_TARGET_DURATION_SECONDS;
+      const targetDuration = Math.max(CONFIG.MIN_TARGET_DURATION_SECONDS, storedTargetDuration, Math.ceil(maxDuration));
       const discontinuitySequence = (await this.ctx.storage.get("discontinuitySequence")) || 0;
       const lines = [
         "#EXTM3U",
         "#EXT-X-VERSION:3",
         `#EXT-X-TARGETDURATION:${targetDuration}`,
         `#EXT-X-MEDIA-SEQUENCE:${segments[0].sequence}`,
-        `#EXT-X-DISCONTINUITY-SEQUENCE:${discontinuitySequence}`,
-        "#EXT-X-START:TIME-OFFSET=-18.000,PRECISE=YES"
+        `#EXT-X-DISCONTINUITY-SEQUENCE:${discontinuitySequence}`
       ];
 
       for (const segment of segments) {
@@ -251,6 +262,8 @@ class TsHlsSegmenter {
     this.ctx = ctx;
     this.sequence = 1;
     this.segments = [];
+    this.retiredSegments = [];
+    this.targetDuration = CONFIG.MIN_TARGET_DURATION_SECONDS;
     this.carry = new Uint8Array(0);
     this.synced = false;
     this.pmtPid = null;
@@ -268,8 +281,37 @@ class TsHlsSegmenter {
   async initialize() {
     this.sequence = (await this.ctx.storage.get("nextSequence")) || 1;
     this.segments = (await this.ctx.storage.get("segments")) || [];
+    this.retiredSegments = (await this.ctx.storage.get("retiredSegments")) || [];
+    const storedTargetDuration = (await this.ctx.storage.get("targetDuration")) || CONFIG.MIN_TARGET_DURATION_SECONDS;
+    const existingMaxDuration = this.segments.length
+      ? Math.max(...this.segments.map(item => item.duration || 0))
+      : CONFIG.TARGET_SEGMENT_SECONDS;
+    // Preserve the target duration already implied by the published segments.
+    // Lowering it mid-playlist can make existing clients stall or reject the stream.
+    this.targetDuration = Math.max(CONFIG.MIN_TARGET_DURATION_SECONDS, storedTargetDuration, Math.ceil(existingMaxDuration));
+    await this.ctx.storage.put("targetDuration", this.targetDuration);
     this.discontinuitySequence = (await this.ctx.storage.get("discontinuitySequence")) || 0;
     this.nextDiscontinuity = this.segments.length > 0;
+    await this.cleanupRetiredSegments();
+  }
+
+  async cleanupRetiredSegments() {
+    const now = Date.now();
+    const keep = [];
+    for (const item of this.retiredSegments) {
+      if (item.deleteAfter > now) {
+        keep.push(item);
+        continue;
+      }
+      try {
+        await this.env.HLS_BUCKET.delete(`${CONFIG.CHANNEL_PREFIX}${item.filename}`);
+      } catch {
+        // Keep failed deletions queued for the next cleanup pass.
+        keep.push({ ...item, deleteAfter: now + 30000 });
+      }
+    }
+    this.retiredSegments = keep;
+    await this.ctx.storage.put("retiredSegments", this.retiredSegments);
   }
 
   async push(chunk) {
@@ -483,21 +525,47 @@ class TsHlsSegmenter {
     });
     this.sequence += 1;
 
-    const removed = this.segments.length > CONFIG.PLAYLIST_WINDOW
-      ? this.segments.splice(0, this.segments.length - CONFIG.PLAYLIST_WINDOW)
-      : [];
+    // HLS target duration is an integer and must cover the longest segment.
+    // Keep it non-decreasing for this live playlist.
+    this.targetDuration = Math.max(CONFIG.MIN_TARGET_DURATION_SECONDS, this.targetDuration, Math.ceil(duration));
+
+    const playlistDurationBeforeTrim = this.segments.reduce(
+      (sum, item) => sum + item.duration, 0
+    );
+    const requiredWindowSeconds = Math.max(
+      CONFIG.PLAYLIST_WINDOW_SECONDS,
+      3 * this.targetDuration
+    );
+
+    let currentDuration = playlistDurationBeforeTrim;
+    const removed = [];
+    while (this.segments.length > CONFIG.MIN_PLAYLIST_SEGMENTS) {
+      const oldest = this.segments[0];
+      if (currentDuration - oldest.duration < requiredWindowSeconds) break;
+      removed.push(this.segments.shift());
+      currentDuration -= oldest.duration;
+    }
+
+    // Keep retired segments briefly so clients holding the previous playlist
+    // can finish fetching them. This is a rolling live buffer, not an archive.
+    const now = Date.now();
+    for (const item of removed) {
+      this.retiredSegments.push({
+        filename: item.filename,
+        deleteAfter: now + Math.ceil((item.duration + playlistDurationBeforeTrim) * 1000)
+      });
+    }
 
     // HLS requires this counter when discontinuity tags roll out of the live window.
     this.discontinuitySequence += removed.filter(item => item.discontinuity).length;
 
-    await Promise.all(removed.map(item =>
-      this.env.HLS_BUCKET.delete(`${CONFIG.CHANNEL_PREFIX}${item.filename}`)
-    ));
-
     await this.ctx.storage.put("nextSequence", this.sequence);
     await this.ctx.storage.put("segments", this.segments);
+    await this.ctx.storage.put("retiredSegments", this.retiredSegments);
+    await this.ctx.storage.put("targetDuration", this.targetDuration);
     await this.ctx.storage.put("discontinuitySequence", this.discontinuitySequence);
-    await this.ctx.storage.put("lastSegmentAt", Date.now());
+    await this.ctx.storage.put("lastSegmentAt", now);
+    await this.cleanupRetiredSegments();
     this.segmentPackets = [];
   }
 }
