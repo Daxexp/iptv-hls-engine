@@ -1,13 +1,13 @@
 const CONFIG = {
   CHANNEL_PREFIX: "ch293/",
-  TARGET_SEGMENT_SECONDS: 4,
+  TARGET_SEGMENT_SECONDS: 6,
   IDLE_TIMEOUT_MS: 12000,
   CONNECT_TIMEOUT_MS: 15000,
   ALARM_RUN_MS: 13 * 60 * 1000,
-  NEXT_ALARM_MS: 13 * 60 * 1000 + 20000,
+  NEXT_ALARM_MS: 13 * 60 * 1000 + 2000,
   RETRY_MIN_MS: 1000,
   RETRY_MAX_MS: 8000,
-  PLAYLIST_WINDOW: 10
+  PLAYLIST_WINDOW: 15
 };
 
 export default {
@@ -61,14 +61,21 @@ export class HlsPackager {
     }
 
     if (url.pathname === "/status") {
-      const [status, segments, lastError] = await Promise.all([
+      const [status, segments, lastError, lastSegmentAt, reconnects, nextSequence] = await Promise.all([
         this.ctx.storage.get("status"),
         this.ctx.storage.get("segments"),
-        this.ctx.storage.get("lastError")
+        this.ctx.storage.get("lastError"),
+        this.ctx.storage.get("lastSegmentAt"),
+        this.ctx.storage.get("reconnects"),
+        this.ctx.storage.get("nextSequence")
       ]);
       return Response.json({
         status: status || "not-started",
         publishedSegments: (segments || []).length,
+        nextSequence: nextSequence || 1,
+        lastSegmentAt: lastSegmentAt || null,
+        secondsSinceLastSegment: lastSegmentAt ? Math.round((Date.now() - lastSegmentAt) / 1000) : null,
+        reconnects: reconnects || 0,
         lastError: lastError || null
       }, { headers: cors });
     }
@@ -98,12 +105,14 @@ export class HlsPackager {
 
       const maxDuration = Math.max(...segments.map(s => s.duration));
       const targetDuration = Math.max(6, Math.ceil(maxDuration));
+      const discontinuitySequence = (await this.ctx.storage.get("discontinuitySequence")) || 0;
       const lines = [
         "#EXTM3U",
         "#EXT-X-VERSION:3",
         `#EXT-X-TARGETDURATION:${targetDuration}`,
         `#EXT-X-MEDIA-SEQUENCE:${segments[0].sequence}`,
-        "#EXT-X-INDEPENDENT-SEGMENTS"
+        `#EXT-X-DISCONTINUITY-SEQUENCE:${discontinuitySequence}`,
+        "#EXT-X-START:TIME-OFFSET=-18.000,PRECISE=YES"
       ];
 
       for (const segment of segments) {
@@ -194,10 +203,12 @@ export class HlsPackager {
           const result = await readWithTimeout(reader, CONFIG.IDLE_TIMEOUT_MS);
           if (result.timeout) {
             await this.ctx.storage.put("lastError", "Source idle timeout; reconnecting");
+            await this.ctx.storage.put("reconnects", ((await this.ctx.storage.get("reconnects")) || 0) + 1);
             break;
           }
           if (result.value.done) {
             await this.ctx.storage.put("lastError", "Source connection ended; reconnecting");
+            await this.ctx.storage.put("reconnects", ((await this.ctx.storage.get("reconnects")) || 0) + 1);
             break;
           }
           if (result.value.value && result.value.value.byteLength) {
@@ -257,6 +268,7 @@ class TsHlsSegmenter {
   async initialize() {
     this.sequence = (await this.ctx.storage.get("nextSequence")) || 1;
     this.segments = (await this.ctx.storage.get("segments")) || [];
+    this.discontinuitySequence = (await this.ctx.storage.get("discontinuitySequence")) || 0;
     this.nextDiscontinuity = this.segments.length > 0;
   }
 
@@ -420,12 +432,33 @@ class TsHlsSegmenter {
   }
 
   async endConnection() {
-    await this.finishGroup();
+    // The current PES may be truncated because the upstream socket ended.
+    // Keep only complete PES groups already accumulated in segmentPackets.
+    this.group = null;
+
     if (this.segmentPackets.length) {
-      const duration = Math.max(0.5, (Date.now() - this.segmentStart) / 1000);
-      await this.writeSegment(duration);
-      this.segmentPackets = [];
+      const duration = (Date.now() - this.segmentStart) / 1000;
+      if (duration >= 1.0) {
+        await this.writeSegment(duration);
+      } else {
+        // Avoid publishing extremely short tail fragments that can destabilize players.
+        this.segmentPackets = [];
+      }
     }
+
+    // A new HTTP response may begin at a different byte offset or with new PSI tables.
+    // Reset packet synchronization and program discovery before reading it.
+    this.carry = new Uint8Array(0);
+    this.synced = false;
+    this.pmtPid = null;
+    this.videoPid = null;
+    this.videoCodec = "h264";
+    this.patPackets = [];
+    this.pmtPackets = [];
+    this.group = null;
+    this.segmentPackets = [];
+    this.segmentStart = 0;
+    this.segmentDiscontinuity = false;
     this.nextDiscontinuity = true;
   }
 
@@ -454,12 +487,16 @@ class TsHlsSegmenter {
       ? this.segments.splice(0, this.segments.length - CONFIG.PLAYLIST_WINDOW)
       : [];
 
+    // HLS requires this counter when discontinuity tags roll out of the live window.
+    this.discontinuitySequence += removed.filter(item => item.discontinuity).length;
+
     await Promise.all(removed.map(item =>
       this.env.HLS_BUCKET.delete(`${CONFIG.CHANNEL_PREFIX}${item.filename}`)
     ));
 
     await this.ctx.storage.put("nextSequence", this.sequence);
     await this.ctx.storage.put("segments", this.segments);
+    await this.ctx.storage.put("discontinuitySequence", this.discontinuitySequence);
     await this.ctx.storage.put("lastSegmentAt", Date.now());
     this.segmentPackets = [];
   }
