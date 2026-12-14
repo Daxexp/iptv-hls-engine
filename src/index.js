@@ -1,10 +1,10 @@
 const CONFIG = {
-  CHANNEL_PREFIX: "ch293-live-edge-v3/",
+  CHANNEL_PREFIX: "ch293-live-edge-v4/",
   TARGET_SEGMENT_SECONDS: 2,
   // Fresh DO identity and R2 prefix reset the stored target duration.
   // Segment on keyframes from 2 seconds onward; target duration starts at 4 seconds.
   MIN_TARGET_DURATION_SECONDS: 4,
-  GENERATION: "live-edge-v3",
+  GENERATION: "live-edge-v4",
   PLAYLIST_WINDOW_SECONDS: 13,
   MIN_PLAYLIST_SEGMENTS: 3,
   IDLE_TIMEOUT_MS: 12000,
@@ -13,6 +13,10 @@ const CONFIG = {
   NEXT_ALARM_MS: 13 * 60 * 1000 + 2000,
   RETRY_MIN_MS: 1000,
   RETRY_MAX_MS: 8000,
+  MAX_REPLAY_BEHIND_SECONDS: 180,
+  MAX_FORWARD_PCR_GAP_SECONDS: 15,
+  PCR_REPLAY_GUARD_SECONDS: 0.10,
+  MIN_FLUSH_SEGMENT_SECONDS: 0.50,
 };
 
 export default {
@@ -37,7 +41,7 @@ export default {
       return new Response("HLS bindings are missing", { status: 500 });
     }
 
-    const id = env.HLS_PACKAGER.idFromName("channel-293-live-edge-v3");
+    const id = env.HLS_PACKAGER.idFromName("channel-293-live-edge-v4");
     return env.HLS_PACKAGER.get(id).fetch(request);
   }
 };
@@ -66,7 +70,7 @@ export class HlsPackager {
     }
 
     if (url.pathname === "/status") {
-      const [status, segments, lastError, lastSegmentAt, reconnects, nextSequence, targetDuration, retiredSegments] = await Promise.all([
+      const [status, segments, lastError, lastSegmentAt, reconnects, nextSequence, targetDuration, retiredSegments, replaySkips] = await Promise.all([
         this.ctx.storage.get("status"),
         this.ctx.storage.get("segments"),
         this.ctx.storage.get("lastError"),
@@ -74,7 +78,8 @@ export class HlsPackager {
         this.ctx.storage.get("reconnects"),
         this.ctx.storage.get("nextSequence"),
         this.ctx.storage.get("targetDuration"),
-        this.ctx.storage.get("retiredSegments")
+        this.ctx.storage.get("retiredSegments"),
+        this.ctx.storage.get("replaySkips")
       ]);
       const active = segments || [];
       return Response.json({
@@ -89,6 +94,7 @@ export class HlsPackager {
         lastSegmentAt: lastSegmentAt || null,
         secondsSinceLastSegment: lastSegmentAt ? Math.round((Date.now() - lastSegmentAt) / 1000) : null,
         reconnects: reconnects || 0,
+        replaySkips: replaySkips || 0,
         lastError: lastError || null
       }, { headers: cors });
     }
@@ -292,8 +298,13 @@ class TsHlsSegmenter {
     this.group = null;
     this.segmentPackets = [];
     this.segmentStart = 0;
+    this.segmentEndAt = 0;
     this.segmentDiscontinuity = false;
     this.nextDiscontinuity = false;
+    this.lastPcrTicks = null;
+    this.awaitingReconnectPcr = false;
+    this.skipUntilPcr = null;
+    this.replaySkips = 0;
   }
 
   async initialize() {
@@ -309,7 +320,12 @@ class TsHlsSegmenter {
     this.targetDuration = Math.max(CONFIG.MIN_TARGET_DURATION_SECONDS, storedTargetDuration, Math.ceil(existingMaxDuration));
     await this.ctx.storage.put("targetDuration", this.targetDuration);
     this.discontinuitySequence = (await this.ctx.storage.get("discontinuitySequence")) || 0;
-    this.nextDiscontinuity = this.segments.length > 0;
+    this.lastPcrTicks = await this.ctx.storage.get("lastPcrTicks");
+    this.awaitingReconnectPcr = this.lastPcrTicks !== null && this.lastPcrTicks !== undefined;
+    this.replaySkips = (await this.ctx.storage.get("replaySkips")) || 0;
+    // Do not mark a discontinuity just because the Durable Object/alarm reconnects.
+    // PCR continuity is checked when the next source connection begins.
+    this.nextDiscontinuity = false;
     await this.cleanupRetiredSegments();
   }
 
@@ -330,6 +346,47 @@ class TsHlsSegmenter {
     }
     this.retiredSegments = keep;
     await this.ctx.storage.put("retiredSegments", this.retiredSegments);
+  }
+
+  async observePcr(packet) {
+    const pcr = parsePcrTicks(packet);
+    if (pcr === null) return this.skipUntilPcr !== null;
+
+    if (this.awaitingReconnectPcr && this.lastPcrTicks !== null) {
+      const delta = signedPcrDelta(pcr, this.lastPcrTicks);
+      this.awaitingReconnectPcr = false;
+
+      if (delta < -(CONFIG.PCR_REPLAY_GUARD_SECONDS * 27000000)) {
+        const behindSeconds = -delta / 27000000;
+        if (behindSeconds <= CONFIG.MAX_REPLAY_BEHIND_SECONDS) {
+          // The provider has started this response from footage already emitted.
+          // Skip the duplicate media until its PCR catches the last published edge.
+          this.skipUntilPcr = (this.lastPcrTicks +
+            CONFIG.PCR_REPLAY_GUARD_SECONDS * 27000000) % PCR_MODULUS;
+          this.group = null;
+          this.segmentPackets = [];
+          this.segmentStart = 0;
+          this.segmentEndAt = 0;
+          this.replaySkips += 1;
+          await this.ctx.storage.put("replaySkips", this.replaySkips);
+          await this.ctx.storage.put("status", "skipping-replayed-media");
+        } else {
+          // A large clock reset is treated as a real new timeline.
+          this.nextDiscontinuity = true;
+        }
+      } else if (delta > CONFIG.MAX_FORWARD_PCR_GAP_SECONDS * 27000000) {
+        this.nextDiscontinuity = true;
+      }
+    }
+
+    if (this.skipUntilPcr !== null) {
+      if (signedPcrDelta(pcr, this.skipUntilPcr) < 0) return true;
+      this.skipUntilPcr = null;
+      await this.ctx.storage.put("status", "running");
+    }
+
+    this.lastPcrTicks = pcr;
+    return false;
   }
 
   async push(chunk) {
@@ -366,6 +423,7 @@ class TsHlsSegmenter {
   }
 
   async processPacket(packet) {
+    if (await this.observePcr(packet)) return;
     const pid = ((packet[1] & 0x1f) << 8) | packet[2];
     const payloadStart = (packet[1] & 0x40) !== 0;
     const adaptationControl = (packet[3] >> 4) & 0x03;
@@ -472,6 +530,7 @@ class TsHlsSegmenter {
         ...group.packets
       ];
       this.segmentStart = group.startedAt;
+      this.segmentEndAt = group.startedAt + 20;
       return;
     }
 
@@ -486,16 +545,24 @@ class TsHlsSegmenter {
         ...group.packets
       ];
       this.segmentStart = group.startedAt;
+      this.segmentEndAt = group.startedAt + 20;
     } else {
       this.segmentPackets.push(...group.packets);
+      this.segmentEndAt = group.startedAt + 20;
     }
   }
 
   async endConnection() {
-    // Do not publish a segment cut off by an upstream disconnect.
-    // The next connection must resynchronize TS packets, reacquire PAT/PMT,
-    // and begin a fresh segment at a detected video keyframe.
+    // Discard only the last unfinished PES group. Preserve and publish the
+    // complete keyframe-led media already accumulated in segmentPackets.
     this.group = null;
+    if (this.segmentPackets.length && this.segmentStart && this.segmentEndAt) {
+      const duration = (this.segmentEndAt - this.segmentStart) / 1000;
+      if (duration >= CONFIG.MIN_FLUSH_SEGMENT_SECONDS) {
+        await this.writeSegment(duration);
+      }
+    }
+
     this.carry = new Uint8Array(0);
     this.synced = false;
     this.pmtPid = null;
@@ -506,8 +573,15 @@ class TsHlsSegmenter {
     this.group = null;
     this.segmentPackets = [];
     this.segmentStart = 0;
+    this.segmentEndAt = 0;
     this.segmentDiscontinuity = false;
-    this.nextDiscontinuity = true;
+    this.awaitingReconnectPcr = this.lastPcrTicks !== null;
+    this.skipUntilPcr = null;
+    if (this.lastPcrTicks !== null) {
+      await this.ctx.storage.put("lastPcrTicks", this.lastPcrTicks);
+    }
+    // A reconnection is not automatically a media discontinuity. The next
+    // connection's PCR is compared with the previous high-water mark.
   }
 
   async writeSegment(duration) {
@@ -570,10 +644,38 @@ class TsHlsSegmenter {
     await this.ctx.storage.put("retiredSegments", this.retiredSegments);
     await this.ctx.storage.put("targetDuration", this.targetDuration);
     await this.ctx.storage.put("discontinuitySequence", this.discontinuitySequence);
+    if (this.lastPcrTicks !== null) {
+      await this.ctx.storage.put("lastPcrTicks", this.lastPcrTicks);
+    }
     await this.ctx.storage.put("lastSegmentAt", now);
     await this.cleanupRetiredSegments();
     this.segmentPackets = [];
   }
+}
+
+const PCR_MODULUS = (2 ** 33) * 300;
+
+function parsePcrTicks(packet) {
+  const adaptationControl = (packet[3] >> 4) & 0x03;
+  if (!(adaptationControl & 0x02) || packet[4] < 7) return null;
+  const flags = packet[5];
+  if (!(flags & 0x10)) return null;
+  const p = packet.subarray(6, 12);
+  const base =
+    p[0] * 33554432 +
+    p[1] * 131072 +
+    p[2] * 512 +
+    p[3] * 2 +
+    (p[4] >> 7);
+  const extension = ((p[4] & 0x01) << 8) | p[5];
+  return base * 300 + extension;
+}
+
+function signedPcrDelta(a, b) {
+  let delta = (a - b) % PCR_MODULUS;
+  if (delta < 0) delta += PCR_MODULUS;
+  if (delta > PCR_MODULUS / 2) delta -= PCR_MODULUS;
+  return delta;
 }
 
 function parsePat(payload) {
